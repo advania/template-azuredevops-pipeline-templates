@@ -1,0 +1,93 @@
+trigger:
+- main
+
+parameters:
+#Backend parameters 
+- name: backendServiceArm
+  type: string
+  default: ''
+
+- name: backendAzureRmResourceGroupName
+  type: string
+  default: ''
+- name: backendAzureRmStorageAccountName
+  type: string
+  default: ''
+- name: backendAzureRmContainerName
+  type: string
+  default: ''
+- name: backendAzureRmKey
+  type: string
+  default: ''
+  
+
+  #Params with default values. Can be overridden in the pipeline definition
+- name: terraformVersion
+  type: string
+  default: 'latest'
+- name: workingDirectory
+  type: string
+  default: '$(System.DefaultWorkingDirectory)/terraform'
+- name: agentPool
+  type: string
+  default: 'azgov-mdp-neu'
+- name: usePublicPool
+  type: boolean
+  default: true
+- name: publicPoolImage
+  type: string
+  default: 'ubuntu-latest'
+- name: failTaskOnFailedTests
+  type: boolean
+  default: false
+- name: secopsStageEnabled
+  type: boolean
+  default: false
+- name: slackToken
+  type: string
+  default: ''
+- name: slackChannel
+  type: string
+  default: 'azure-governance-pipelines'
+
+
+stages:
+- ${{ if eq(parameters.secopsStageEnabled, true) }}:
+  - template: ado-template-secops.yml
+    parameters:
+      workingDirectory: ${{ parameters.workingDirectory }}
+      agentPool: ${{ parameters.agentPool }}
+      usePublicPool: ${{ parameters.usePublicPool }}
+      publicPoolImage: ${{ parameters.publicPoolImage }}
+      failTaskOnFailedTests: ${{ parameters.failTaskOnFailedTests }}
+
+- template: ado-template-build.yml
+  parameters:
+    backendServiceArm: ${{ parameters.backendServiceArm }}
+    backendAzureRmResourceGroupName: ${{ parameters.backendAzureRmResourceGroupName }}
+    backendAzureRmStorageAccountName: ${{ parameters.backendAzureRmStorageAccountName }}
+    backendAzureRmContainerName: ${{ parameters.backendAzureRmContainerName }}
+    backendAzureRmKey: ${{ parameters.backendAzureRmKey }}
+    terraformVersion: ${{ parameters.terraformVersion }}
+    workingDirectory: ${{ parameters.workingDirectory }}
+    agentPool: ${{ parameters.agentPool }}
+    usePublicPool: ${{ parameters.usePublicPool }}
+    publicPoolImage: ${{ parameters.publicPoolImage }}
+    slackToken: ${{ parameters.slackToken }}
+    slackChannel: ${{ parameters.slackChannel }}
+   
+
+- template: ado-template-deploy.yml
+  parameters:
+    backendServiceArm: ${{ parameters.backendServiceArm }}
+    backendAzureRmResourceGroupName: ${{ parameters.backendAzureRmResourceGroupName }}
+    backendAzureRmStorageAccountName: ${{ parameters.backendAzureRmStorageAccountName }}
+    backendAzureRmContainerName: ${{ parameters.backendAzureRmContainerName }}
+    backendAzureRmKey: ${{ parameters.backendAzureRmKey }}
+    terraformVersion: ${{ parameters.terraformVersion }}
+    workingDirectory: ${{ parameters.workingDirectory }}
+    agentPool: ${{ parameters.agentPool }}
+    usePublicPool: ${{ parameters.usePublicPool }}
+    publicPoolImage: ${{ parameters.publicPoolImage }}
+    slackToken: ${{ parameters.slackToken }}
+    slackChannel: ${{ parameters.slackChannel }}

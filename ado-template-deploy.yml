@@ -1,0 +1,156 @@
+parameters:
+- name: backendServiceArm
+  type: string
+- name: backendAzureRmResourceGroupName
+  type: string
+- name: backendAzureRmStorageAccountName
+  type: string
+- name: backendAzureRmContainerName
+  type: string
+- name: backendAzureRmKey
+  type: string
+- name: terraformVersion
+  type: string
+- name: workingDirectory
+  type: string
+- name: agentPool
+  type: string
+- name: usePublicPool
+  type: boolean
+  default: false
+- name: publicPoolImage
+  type: string
+  default: 'ubuntu-latest'
+- name: slackToken
+  type: string
+  default: ''
+- name: slackChannel
+  type: string
+  default: 'azure-governance-pipelines'
+
+
+stages:
+## DEPLOYMENT STAGE ##
+- stage: 'Deploy'
+  displayName: 'Deploy Stage'
+  dependsOn: Build
+  condition: and(succeeded('Build'), eq(dependencies.Build.outputs['Build.SetChangesPresent.ChangesPresent'], 'true'))
+  variables:
+  - group: 'SharedPipelineVariables'
+  jobs:
+  - deployment: Deploy
+    displayName: 'Deploy'
+    environment: prod
+    pool:
+      ${{ if eq(parameters.usePublicPool, true) }}:
+        vmImage: ${{ parameters.publicPoolImage }}
+      ${{ else }}:
+        name: ${{ parameters.agentPool }}
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - checkout: self
+
+          - task: DownloadPipelineArtifact@2
+            inputs:
+              buildType: 'current'
+              artifactName: 'tfplan'
+              targetPath: '$(Pipeline.Workspace)'
+
+          - task: TerraformInstaller@1
+            displayName: 'Terraform install'
+            inputs:
+              terraformVersion: ${{ parameters.terraformVersion }}
+
+          # Create directory and unzip tfplan artifact 
+          - script: |
+              mkdir "$(System.DefaultWorkingDirectory)/tfplan" && tar -xvf "$(Pipeline.Workspace)/tfplan.tgz" -C "$(System.DefaultWorkingDirectory)/tfplan"
+            displayName: "Create directory and unzip tfplan artifact"
+
+         
+
+   
+
+          # Terraform Init
+          - task: TerraformCLI@1
+            displayName: 'Terraform init'
+            inputs:
+              command: 'init'
+              backendServiceArm: ${{ parameters.backendServiceArm }}
+              backendAzureRmResourceGroupName: ${{ parameters.backendAzureRmResourceGroupName }}
+              backendAzureRmStorageAccountName: ${{ parameters.backendAzureRmStorageAccountName }}
+              backendAzureRmContainerName: ${{ parameters.backendAzureRmContainerName }}
+              backendAzureRmKey: ${{ parameters.backendAzureRmKey }}
+              workingDirectory: '$(System.DefaultWorkingDirectory)/tfplan'
+
+     
+          # Terraform Apply with variables
+          - task: TerraformCLI@1
+            name: tfapply
+            inputs:
+              command: 'apply'
+              workingDirectory: '$(System.DefaultWorkingDirectory)/tfplan'
+              commandOptions: '-auto-approve -input=false plan.tfplan'
+              environmentServiceName: ${{ parameters.backendServiceArm }}
+            displayName: "Terraform apply tfplan"
+   
+          # Post Terraform Apply results to Slack
+          - task: PowerShell@2
+            displayName: 'Post Terraform Apply Results to Slack'
+            condition: always() # This ensures the task runs even if previous tasks fail
+            inputs:
+              targetType: 'inline'
+              workingDirectory: '$(System.DefaultWorkingDirectory)/tfplan'
+              script: |
+                # Check if Terraform apply succeeded
+                $applyResult = "Success"
+                $applyIcon = "✅"
+                
+                # Check if the task failed by looking at the previous task status
+                if ($env:AGENT_JOBSTATUS -eq "Failed") {
+                  $applyResult = "Failed"
+                  $applyIcon = "❌"
+                }
+                
+                $slackMessage = @{
+                  blocks = @(
+                    @{
+                      type = "header"
+                      text = @{
+                        type = "plain_text"
+                        text = "$applyIcon Terraform Apply $applyResult"
+                      }
+                    }
+                    @{
+                      type = "section"
+                      text = @{
+                        type = "mrkdwn"
+                        text = "Pipeline: $(Build.DefinitionName)`nTriggered by: $(Build.RequestedFor)`nBuild: <$(System.TeamFoundationCollectionUri)$(System.TeamProject)/_build/results?buildId=$(Build.BuildId)|#$(Build.BuildId)>`n`nEnvironment: prod`nStatus: $applyResult`nCompleted at: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+                      }
+                    }
+                  )
+                }
+                
+                # Post to Slack webhook
+                $headers = @{
+                  'Content-Type' = 'application/json'
+                  'Authorization' = 'Bearer ${{ parameters.slackToken }}'
+                }
+                
+                try {
+                  # Add channel to the message body
+                  $messageBody = @{
+                    channel = '${{ parameters.slackChannel }}'
+                    blocks = $slackMessage.blocks
+                    text = "Terraform Apply $applyResult"
+                  } | ConvertTo-Json -Depth 10 -Compress
+                  
+                  Write-Host "Debug - Message Body: $messageBody"
+                  Invoke-RestMethod -Uri 'https://slack.com/api/chat.postMessage' -Method Post -Body $messageBody -Headers $headers
+                  Write-Host "Successfully posted apply results to Slack"
+                }
+                catch {
+                  Write-Warning "Failed to post to Slack: $_"
+                  # Don't fail the build if posting fails
+                }

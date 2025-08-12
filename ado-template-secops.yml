@@ -1,0 +1,51 @@
+parameters:
+- name: workingDirectory
+  type: string
+- name: agentPool
+  type: string
+- name: usePublicPool
+  type: boolean
+  default: false
+- name: publicPoolImage
+  type: string
+  default: 'ubuntu-latest'
+- name: failTaskOnFailedTests
+  type: boolean
+
+stages:
+## SecOps Stage ##
+- stage: 'SecOps'
+  displayName: 'SecOps Stage'
+  jobs:
+  - job: SecOps
+    displayName: 'SecOps Job'
+    pool:
+      ${{ if eq(parameters.usePublicPool, true) }}:
+        vmImage: ${{ parameters.publicPoolImage }}
+      ${{ else }}:
+        name: ${{ parameters.agentPool }}
+    steps:
+    - bash: |
+            docker pull bridgecrew/checkov
+
+      workingDirectory: ${{ parameters.workingDirectory }}
+      displayName: "Pull Checkov docker image"
+    
+    - bash: |
+        docker run \
+        --volume ${{ parameters.workingDirectory }}:/tf bridgecrew/checkov \
+        --directory /tf \
+        --output junitxml \
+        --soft-fail --skip-check CKV_TF_1 \
+        > CheckovReport.xml
+      workingDirectory: ${{ parameters.workingDirectory }}
+      displayName: "Run checkov tests"
+    
+    - task: PublishTestResults@2
+      inputs:
+        testRunTitle: "Checkov Results"
+        failTaskOnFailedTests: ${{ parameters.failTaskOnFailedTests }}
+        testResultsFormat: "JUnit"
+        testResultsFiles: "CheckovReport.xml"
+        searchFolder: "${{ parameters.workingDirectory }}"
+      displayName: "Publish Checkov scan results"

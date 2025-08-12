@@ -1,0 +1,222 @@
+parameters:
+- name: backendServiceArm
+  type: string
+- name: backendAzureRmResourceGroupName
+  type: string
+- name: backendAzureRmStorageAccountName
+  type: string
+- name: backendAzureRmContainerName
+  type: string
+- name: backendAzureRmKey
+  type: string
+- name: terraformVersion
+  type: string
+- name: workingDirectory
+  type: string
+- name: agentPool
+  type: string
+- name: usePublicPool
+  type: boolean
+  default: false
+- name: publicPoolImage
+  type: string
+  default: 'ubuntu-latest'
+- name: slackToken
+  type: string
+  default: ''
+- name: slackChannel
+  type: string
+  default: 'azure-governance-pipelines'
+
+
+
+stages:
+## BUILD STAGE ##
+- stage: 'Build'
+  displayName: 'Build Stage'
+  variables:
+  - group: 'SharedPipelineVariables'
+  jobs:
+  - job: Build
+    displayName: 'Build Job'
+    pool:
+      ${{ if eq(parameters.usePublicPool, true) }}:
+        vmImage: ${{ parameters.publicPoolImage }}
+      ${{ else }}:
+        name: ${{ parameters.agentPool }}
+    steps:
+    - bash: |
+        echo "Pipeline Parameters:"
+        echo "===================="
+        echo "backendServiceArm: ${{ parameters.backendServiceArm }}"
+        echo "backendAzureRmResourceGroupName: ${{ parameters.backendAzureRmResourceGroupName }}"
+        echo "backendAzureRmStorageAccountName: ${{ parameters.backendAzureRmStorageAccountName }}"
+        echo "backendAzureRmContainerName: ${{ parameters.backendAzureRmContainerName }}"
+        echo "backendAzureRmKey: ${{ parameters.backendAzureRmKey }}"
+        echo "terraformVersion: ${{ parameters.terraformVersion }}"
+        echo "workingDirectory: ${{ parameters.workingDirectory }}"
+        echo "agentPool: ${{ parameters.agentPool }}"
+        echo "usePublicPool: ${{ parameters.usePublicPool }}"
+        echo "publicPoolImage: ${{ parameters.publicPoolImage }}"
+        
+        echo -e "\nPipeline Variables:"
+        echo "===================="
+        echo "TERRAFORM_PLAN_HAS_CHANGES: $(TERRAFORM_PLAN_HAS_CHANGES)"
+        echo "Build.ArtifactStagingDirectory: $(Build.ArtifactStagingDirectory)"
+        echo "System.DefaultWorkingDirectory: $(System.DefaultWorkingDirectory)"
+        
+        echo -e "\nEnvironment Variables:"
+        echo "===================="
+        env | sort
+      displayName: 'DEBUG - Print Pipeline Variables'
+
+    - bash: |
+        echo "Worker Public IP Address:"
+        echo "========================="
+        PUBLIC_IP=$(curl -s https://api.ipify.org)
+        echo $PUBLIC_IP
+      displayName: 'DEBUG - Worker Public IP Address'
+
+    - task: TerraformInstaller@0
+      displayName: "Terraform Install"
+      inputs:
+        terraformVersion: ${{ parameters.terraformVersion }}
+        
+
+            
+        
+     
+    - task: TerraformCLI@1
+      displayName: 'Terraform init'
+      inputs:
+        command: 'init'
+        workingDirectory: '${{ parameters.workingDirectory }}'
+        backendType: 'azurerm'
+        backendServiceArm: ${{ parameters.backendServiceArm }} 
+        backendAzureRmResourceGroupName: '${{ parameters.backendAzureRmResourceGroupName }}'
+        backendAzureRmStorageAccountName: '${{ parameters.backendAzureRmStorageAccountName }}'
+        backendAzureRmContainerName: '${{ parameters.backendAzureRmContainerName }}'
+        backendAzureRmKey: '${{ parameters.backendAzureRmKey }}'
+        allowTelemetryCollection: true
+          
+
+    
+    - task: TerraformCLI@1
+      name: tfplan
+      displayName: 'Terraform Plan'
+      inputs:
+        command: 'plan'
+        commandOptions: '-input=false -out=plan.tfplan -detailed-exitcode'
+        workingDirectory: ${{ parameters.workingDirectory }}
+        environmentServiceName: ${{ parameters.backendServiceArm }}
+        publishPlanResults: "planpublish"
+        
+    - task: PowerShell@2
+      displayName: 'Parse and Post Terraform Plan'
+      condition: eq(variables['TERRAFORM_PLAN_HAS_CHANGES'], 'true')
+      inputs:
+        targetType: 'inline'
+        workingDirectory: ${{ parameters.workingDirectory }}
+        script: |
+          # Show the plan in JSON format
+          $planJson = terraform show -json plan.tfplan
+          
+          # Parse the plan
+          $plan = $planJson | ConvertFrom-Json
+          
+          # Filter out no-op changes and format the changes
+          $changes = $plan.resource_changes | Where-Object { $_.change.actions -notcontains 'no-op' } | ForEach-Object {
+            @{
+              type = $_.type
+              address = $_.address
+              actions = $_.change.actions
+            }
+          }
+          
+          # Format message for Slack
+          $createCount = ($plan.resource_changes | Where-Object { $_.change.actions -contains 'create' }).Count
+          $updateCount = ($plan.resource_changes | Where-Object { $_.change.actions -contains 'update' }).Count
+          $deleteCount = ($plan.resource_changes | Where-Object { $_.change.actions -contains 'delete' }).Count
+          
+          $changeDetails = $changes | ForEach-Object {
+            $action = $_.actions -join ','
+            "• ${action}: $($_.type) - $($_.address)"
+          }
+          
+          # Join the details and check length
+          $detailedText = $changeDetails -join "`n"
+          if ($detailedText.Length -gt 3000) {
+            $detailedText = "Too many changes to display in Slack. Please check the pipeline for details."
+          }
+          
+          $slackMessage = @{
+            blocks = @(
+              @{
+                type = "header"
+                text = @{
+                  type = "plain_text"
+                  text = "🔄 Terraform Plan Changes"
+                }
+              }
+              @{
+                type = "section"
+                text = @{
+                  type = "mrkdwn"
+                  text = "Pipeline: $(Build.DefinitionName)`nTriggered by: $(Build.RequestedFor)`nBuild: <$(System.TeamFoundationCollectionUri)$(System.TeamProject)/_build/results?buildId=$(Build.BuildId)|#$(Build.BuildId)>`n`nSummary of Changes:`n[+] Create: $createCount`n[~] Update: $updateCount`n[-] Delete: $deleteCount`n`nDetailed Changes:`n$detailedText"
+                }
+              }
+            )
+          }
+          
+          # Post to Slack webhook
+          $headers = @{
+            'Content-Type' = 'application/json'
+            'Authorization' = 'Bearer ${{ parameters.slackToken }}'
+          }
+          
+          try {
+            # Add channel to the message body
+            $messageBody = @{
+              channel = '${{ parameters.slackChannel }}'
+              blocks = $slackMessage.blocks
+              text = "Terraform Plan Changes Detected"
+            } | ConvertTo-Json -Depth 10 -Compress
+            
+            Write-Host "Debug - Message Body: $messageBody"
+            Invoke-RestMethod -Uri 'https://slack.com/api/chat.postMessage' -Method Post -Body $messageBody -Headers $headers
+            Write-Host "Successfully posted plan to Slack"
+          }
+          catch {
+            Write-Warning "Failed to post to Slack: $_"
+            # Don't fail the build if posting fails
+          }
+
+    - task: ArchiveFiles@2
+      condition: eq(variables['TERRAFORM_PLAN_HAS_CHANGES'], 'true')
+      displayName: 'Create Plan Artifact'
+      inputs:
+        rootFolderOrFile: ${{ parameters.workingDirectory }}
+        includeRootFolder: false
+        archiveType: 'tar'
+        tarCompression: 'gz'
+        archiveFile: '$(Build.ArtifactStagingDirectory)/tfplan.tgz'
+        replaceExistingArchive: true
+
+    - task: PublishPipelineArtifact@1
+      condition: eq(variables['TERRAFORM_PLAN_HAS_CHANGES'], 'true')
+      displayName: 'Publish Plan Artifact'
+      inputs:
+        targetPath: '$(Build.ArtifactStagingDirectory)'
+        artifactName: 'tfplan'
+
+    - task: Bash@3
+      condition: eq(variables['TERRAFORM_PLAN_HAS_CHANGES'], 'true')
+      displayName: 'List all Folders in Build.ArtifactStagingDirectory'
+      inputs:
+        targetType: 'inline'
+        script: |
+          tree $(Build.ArtifactStagingDirectory)
+    
+    - bash: echo "##vso[task.setvariable variable=ChangesPresent;isOutput=true]true"
+      name:  SetChangesPresent
+      condition: eq(variables['TERRAFORM_PLAN_HAS_CHANGES'], 'true')
